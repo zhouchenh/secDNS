@@ -1,0 +1,45 @@
+name: hygiene
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  public-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for private addresses, local paths, external replace directives, and raw keys
+        run: |
+          set -euo pipefail
+          fail=0
+
+          # 1. RFC 6598 CGNAT addresses (100.64.0.0/10) should not appear in public code/docs/tests
+          if git grep -n -I -E '\b100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]+\.[0-9]+\b' -- ':!accelerated-domains.china.conf' ':!go.sum' ':!.github/workflows/hygiene.yml'; then
+            echo "::error::Found RFC 6598 CGNAT IP address; use RFC 5737 documentation IPs (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)."
+            fail=1
+          fi
+
+          # 2. Local workstation user paths
+          if git grep -n -I -E '(C:\\Users\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)' -- ':!accelerated-domains.china.conf' ':!go.sum' ':!.github/workflows/hygiene.yml'; then
+            echo "::error::Found machine-local user path."
+            fail=1
+          fi
+
+          # 3. Relative Go module replace directives pointing outside the repository
+          if git grep -n -I -E '^\s*replace\s+.*=>\s*\.\./' -- '**/go.mod' 'go.mod'; then
+            echo "::error::Found relative replace directive pointing outside this repository."
+            fail=1
+          fi
+
+          # 4. Embedded PEM private keys (excluding Go runtime key-generation string literals)
+          if git grep -n -I -E -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' -- ':!go.sum' ':!.github/workflows/hygiene.yml'; then
+            echo "::error::Found embedded PEM private key material."
+            fail=1
+          fi
+
+          exit "$fail"
