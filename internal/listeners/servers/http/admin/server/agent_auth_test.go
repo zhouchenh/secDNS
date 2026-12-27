@@ -38,7 +38,7 @@ func agentTestServer(t *testing.T, permissions []adminauth.Scope) (*HTTPAdminSer
 		t.Fatal(e)
 	}
 	h := &HTTPAdminServer{Token: "legacy-value", AgentAuthConfigured: true}
-	h.BindAgentAuth(s, "https://secdns.aircloud.pro")
+	h.BindAgentAuth(s, "https://dns.example.com")
 	return h, token
 }
 
@@ -50,7 +50,7 @@ func TestAgentRouteScopeAndAmbiguity(t *testing.T) {
 	h, token := agentTestServer(t, []adminauth.Scope{adminauth.UIView, adminauth.RecordsRead})
 	handler := h.withScopes(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }, false, adminauth.RecordsWrite)
 	for _, header := range []string{"", "Bearer bad", "Bearer " + token} {
-		r := httptest.NewRequest("POST", "https://secdns.aircloud.pro/admin/snapshot", nil)
+		r := httptest.NewRequest("POST", "https://dns.example.com/admin/snapshot", nil)
 		r.Header.Set("Authorization", header)
 		r.Body = noRead{t}
 		w := httptest.NewRecorder()
@@ -86,7 +86,7 @@ func TestAgentExchangeCookieCSRFAndLogout(t *testing.T) {
 	mux := http.NewServeMux()
 	h.agentRoutes(mux, "/admin")
 	request := func(method, path string) *http.Request {
-		r := httptest.NewRequest(method, "https://secdns.aircloud.pro/admin/"+path, nil)
+		r := httptest.NewRequest(method, "https://dns.example.com/admin/"+path, nil)
 		r.Header.Set("Origin", h.agent.origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
@@ -260,7 +260,7 @@ func TestDeniedMutationDoesNotRefreshSession(t *testing.T) {
 				t.Fatal(e)
 			}
 			now = now.Add(14 * time.Minute)
-			r := httptest.NewRequest("POST", "https://secdns.aircloud.pro/admin/snapshot", nil)
+			r := httptest.NewRequest("POST", "https://dns.example.com/admin/snapshot", nil)
 			r.Header.Set("Origin", h.agent.origin)
 			r.Header.Set("Sec-Fetch-Site", "same-origin")
 			r.Header.Set("Content-Type", "application/json")

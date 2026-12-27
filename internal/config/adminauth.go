@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,8 @@ type authBinding struct {
 }
 type authInstance struct {
 	core.Instance
-	bindings []authBinding
+	bindings       []authBinding
+	followerStatus []followerStatusBinding
 }
 
 func (i *authInstance) PrepareAdminAuth() (func() error, error) {
@@ -132,20 +134,20 @@ func parseAdminBindings(raw interface{}, c *Config) ([]authBinding, error) {
 		if !ok {
 			return nil, adminauth.ErrInvalid
 		}
+		var h *admin.HTTPAdminServer
+		if index < len(c.Listeners) {
+			h, _ = c.Listeners[index].(*admin.HTTPAdminServer)
+		}
 		name, p := m["authStore"]
 		originRaw, op := m["publicOrigin"]
 		rpRaw, rpp := m["passkeyRPID"]
 		if !p {
-			if op || rpp {
+			if op || rpp || h != nil && (len(h.TrustedProxySources) != 0 || h.TrustedSSO != nil || h.ListenUnix != "") {
 				return nil, adminauth.ErrInvalid
 			}
 			continue
 		}
-		if index >= len(c.Listeners) {
-			return nil, adminauth.ErrInvalid
-		}
-		h, ok := c.Listeners[index].(*admin.HTTPAdminServer)
-		if !ok {
+		if h == nil {
 			return nil, adminauth.ErrInvalid
 		}
 		n, ok := name.(string)
@@ -171,6 +173,21 @@ func parseAdminBindings(raw interface{}, c *Config) ([]authBinding, error) {
 			if !ok || adminauth.ValidatePasskeyOrigin(origin, rp) != nil {
 				return nil, adminauth.ErrInvalid
 			}
+		}
+		if len(h.TrustedProxySources) != 0 && origin == "" {
+			return nil, adminauth.ErrInvalid
+		}
+		// Every unix-socket peer is treated as the edge proxy: that needs the exact origin.
+		if h.ListenUnix != "" && (origin == "" || !admin.ValidListenUnixPath(h.ListenUnix)) {
+			return nil, adminauth.ErrInvalid
+		}
+		if h.RecordAuthorityURL != "" && origin == "" {
+			return nil, adminauth.ErrInvalid
+		}
+		// Trusted SSO needs the exact HTTPS origin, a loopback trusted proxy
+		// source and a readable private secret before anything is served.
+		if h.TrustedSSO != nil && (origin == "" || h.ValidateTrustedSSO() != nil || h.LoadTrustedSSOSecret() != nil) {
+			return nil, adminauth.ErrInvalid
 		}
 		used[n] = true
 		h.AgentAuthConfigured = true
@@ -203,8 +220,77 @@ func validateAdminAuthSyntax(raw []byte) error {
 	var listeners []json.RawMessage
 	if value, ok := root["listeners"]; ok && json.Unmarshal(value, &listeners) == nil {
 		for _, value := range listeners {
-			if _, e := authObject(value, map[string]bool{"authStore": true, "publicOrigin": true, "passkeyRPID": true}); e != nil {
+			entry, e := authObject(value, map[string]bool{"authStore": true, "publicOrigin": true, "passkeyRPID": true, "config": true})
+			if e != nil {
 				return e
+			}
+			if raw, ok := entry["config"]; ok {
+				var cfg map[string]json.RawMessage
+				if json.Unmarshal(raw, &cfg) == nil {
+					if proxyRaw, proxySet := cfg["trustedProxySources"]; proxySet {
+						if _, e := authObject(raw, map[string]bool{"trustedProxySources": true}); e != nil {
+							return e
+						}
+						var values []string
+						if json.Unmarshal(proxyRaw, &values) != nil || len(values) == 0 || len(values) > 8 {
+							return adminauth.ErrInvalid
+						}
+						seen := map[netip.Addr]bool{}
+						for _, raw := range values {
+							address, e := netip.ParseAddr(raw)
+							if e != nil || raw == "" || strings.TrimSpace(raw) != raw || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
+								return adminauth.ErrInvalid
+							}
+							address = address.Unmap()
+							if seen[address] {
+								return adminauth.ErrInvalid
+							}
+							seen[address] = true
+						}
+					}
+					if _, unixSet := cfg["listenUnix"]; unixSet {
+						if _, e := authObject(raw, map[string]bool{"listenUnix": true}); e != nil {
+							return e
+						}
+					}
+					if ssoRaw, ssoSet := cfg["trustedSSO"]; ssoSet {
+						if _, e := authObject(raw, map[string]bool{"trustedSSO": true}); e != nil {
+							return e
+						}
+						fields, e := authObject(ssoRaw, nil)
+						if e != nil {
+							return e
+						}
+						var decoded interface{}
+						if json.Unmarshal(ssoRaw, &decoded) != nil {
+							return adminauth.ErrInvalid
+						}
+						if _, ok := admin.ParseTrustedSSO(decoded); !ok || len(fields) < 8 || len(fields) > 11 {
+							return adminauth.ErrInvalid
+						}
+					}
+					_, urlSet := cfg["recordAuthorityURL"]
+					_, tokenSet := cfg["recordAuthorityToken"]
+					_, fileSet := cfg["recordAuthorityTokenFile"]
+					if urlSet || tokenSet || fileSet {
+						if tokenSet == fileSet {
+							return adminauth.ErrInvalid
+						}
+						if _, e := authObject(raw, map[string]bool{"recordAuthorityURL": true, "recordAuthorityToken": true, "recordAuthorityTokenFile": true}); e != nil {
+							return e
+						}
+						credentialKey := "recordAuthorityToken"
+						if fileSet {
+							credentialKey = "recordAuthorityTokenFile"
+						}
+						for _, key := range []string{"recordAuthorityURL", credentialKey} {
+							var text string
+							if json.Unmarshal(cfg[key], &text) != nil || text == "" {
+								return adminauth.ErrInvalid
+							}
+						}
+					}
+				}
 			}
 		}
 	}

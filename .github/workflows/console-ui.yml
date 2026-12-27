@@ -1,0 +1,35 @@
+name: console-ui
+
+# CI-safe checks for the admin console UI: string catalogue, theme/tokens, the single
+# sign-on path carrying no break-glass/recovery/password/TOTP wording, and the slice-2
+# guards (drafts kept across step-up, dates re-rendered on a language switch) and the slice-3
+# layout, state, contrast and node-inventory checks. These
+# open no network listeners and need no browser. The record-gateway removal checks use
+# loopback test servers only (httptest), on the CI runner.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  console-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+      - name: Console UI tests
+        run: |
+          umask 077
+          go test -count=1 -run 'TestConsoleCatalogueComplete|TestConsoleThemeAndTokens|TestSSOPathServesNoLocalCredentialWording|TestConsoleActualRoutes|TestConsoleHandoffPreservesExistingMechanism|TestTrustedSSOPageCarriesNoPasswordField|TestConsoleSlice2Static|TestConsoleSlice3Static' ./internal/listeners/servers/http/admin/server/
+      - name: Record removal confirmation (gateway and authority)
+        run: |
+          umask 077
+          go test -count=1 -run 'TestRecordGatewayRequiresConfirmationForEveryRemoval|TestRecordGatewayDeletionKeyCanonical|TestNodeDrainRefusesLastHealthyProvider|TestRRsetDeletionRemovalConfirmationAuthority|TestRecordGatewayRemovalConfirmationOlderAuthority|TestSnapshotRemovalConfirmationHeader|TestSnapshotReplacementRemovalConfirmationCompatibility|TestSnapshotExactImportRequiresRemovalConfirmation' ./internal/listeners/servers/http/admin/server/
+          go test -count=1 -run 'TestRRsetMutationConfirmRemovals|TestReplacementConfirmRemovals' ./internal/recordset/
+      - name: Editor state (drafts, Undo, removal counts)
+        run: node scripts/test-versioned-editor-state.cjs

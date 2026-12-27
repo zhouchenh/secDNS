@@ -7,8 +7,10 @@ import (
 	"github.com/miekg/dns"
 	"github.com/zhouchenh/go-descriptor"
 	"github.com/zhouchenh/secDNS/internal/common"
+	"github.com/zhouchenh/secDNS/internal/upstream/diagnostics"
 	"github.com/zhouchenh/secDNS/pkg/upstream/resolver"
 	"golang.org/x/sync/singleflight"
+	"math"
 	"math/rand"
 	"net"
 	"strconv"
@@ -31,7 +33,7 @@ type Cache struct {
 	CleanupInterval       time.Duration     // How often to run cleanup (default 60s)
 	ServeStale            bool              // Serve stale responses while refreshing
 	StaleDuration         time.Duration     // How long stale responses are valid
-	DefaultPositiveTTL    time.Duration     // Default TTL for positive responses lacking TTLs
+	DefaultPositiveTTL    time.Duration     // Retained for config compatibility; unused (record TTLs are never capped by it)
 	DefaultFallbackTTL    time.Duration     // Fallback TTL when no records contain TTL
 	TTLJitterPercent      float64           // Randomize expirations to avoid thundering herd
 	PrefetchThreshold     uint64            // Access count threshold for background refresh
@@ -46,6 +48,10 @@ type Cache struct {
 	lru     *LRUList
 	mutex   sync.RWMutex
 	queue   expirationHeap
+	// entriesHighWater is the largest len(entries) since the map was last allocated.
+	// Go maps never release buckets, so cleanup re-makes the map once it has drained
+	// far below this mark.
+	entriesHighWater int
 
 	// Statistics (atomic counters)
 	hits      uint64
@@ -54,13 +60,12 @@ type Cache struct {
 
 	// Lifecycle management
 	initOnce    sync.Once
+	stopOnce    sync.Once
 	stopCleanup chan struct{}
 	cleanupDone sync.WaitGroup
 	requests    singleflight.Group
 	rng         *rand.Rand
 	rngMutex    sync.Mutex
-
-	domainStats sync.Map
 
 	upstreamLimiter *requestLimiter
 }
@@ -88,14 +93,6 @@ type Stats struct {
 	HitRate   float64 // Cache hit rate (hits / total requests)
 }
 
-// DomainStats captures per-domain cache behavior.
-type DomainStats struct {
-	Hits        uint64
-	Misses      uint64
-	Prefetches  uint64
-	StaleServed uint64
-}
-
 var typeOfCache = descriptor.TypeOfNew(new(*Cache))
 
 const cacheControlOptionCode = 0xFDE9
@@ -107,14 +104,15 @@ const (
 	defaultMaxConcurrentRequests = 256
 	defaultMaxQueuedRequests     = 512
 	defaultRequestQueueTimeout   = time.Second
+
+	// compactMinSlack is the minimum amount of unused heap capacity or map high-water
+	// slack before cleanup bothers to reallocate them at the live size.
+	compactMinSlack = 1024
 )
 
-type domainStatsCounters struct {
-	hits        uint64
-	misses      uint64
-	prefetches  uint64
-	staleServed uint64
-}
+// DefaultMaxEntries is the entry cap used when a cache config omits maxEntries.
+// At roughly 600-700 bytes of live heap per entry this is about 7 MB per cache.
+const DefaultMaxEntries = 10000
 
 type cacheControlDirectives struct {
 	skipCache       bool
@@ -214,12 +212,9 @@ func (c *Cache) Resolve(query *dns.Msg, depth int) (*dns.Msg, error) {
 		return c.Resolver.Resolve(query, depth-1)
 	}
 
-	qName := strings.ToLower(query.Question[0].Name)
-
 	// Try cache lookup
 	if response, entry, _, stale, found := c.get(key); found {
 		atomic.AddUint64(&c.hits, 1)
-		c.recordDomainHit(qName, stale)
 		// Set the query ID to match the incoming query
 		response.Id = query.Id
 		if stale {
@@ -232,7 +227,6 @@ func (c *Cache) Resolve(query *dns.Msg, depth int) (*dns.Msg, error) {
 
 	// Cache miss - query upstream
 	atomic.AddUint64(&c.misses, 1)
-	c.recordDomainMiss(qName)
 	value, err, _ := c.requests.Do(key, func() (interface{}, error) {
 		return c.fetchAndStore(query.Copy(), depth-1, key)
 	})
@@ -386,6 +380,9 @@ func (c *Cache) setWithDirectives(key string, response *dns.Msg, directives cach
 	entry.ExpiresAt = entry.CachedAt.Add(time.Duration(entry.OriginalTTL) * time.Second)
 
 	c.entries[key] = entry
+	if len(c.entries) > c.entriesHighWater {
+		c.entriesHighWater = len(c.entries)
+	}
 	c.pushExpiration(key, entry.ExpiresAt)
 }
 
@@ -419,7 +416,13 @@ func (c *Cache) fetchAndStore(query *dns.Msg, depth int, key string) (*dns.Msg, 
 	if depth < 0 {
 		return nil, resolver.ErrLoopDetected
 	}
+	queued := diagnostics.Begin(query, "cache.slot_wait")
 	release, err := c.acquireUpstreamSlot()
+	outcome := "acquired"
+	if err != nil {
+		outcome = "error"
+	}
+	queued.End(outcome)
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +615,12 @@ func (c *Cache) applyTTLJitter(ttl uint32) uint32 {
 	if adjusted < 1 {
 		adjusted = 1
 	}
+	// Jitter runs after the MaxTTL clamp; clamp again so MaxTTL stays a true upper bound.
+	if c.MaxTTL > 0 {
+		if maxTTL := int(c.MaxTTL.Seconds()); adjusted > maxTTL {
+			adjusted = maxTTL
+		}
+	}
 	return uint32(adjusted)
 }
 
@@ -634,33 +643,34 @@ func (c *Cache) extractTTL(response *dns.Msg) uint32 {
 		return c.getTTLForNegativeResponse(response)
 	}
 
-	// For positive responses, find minimum TTL in answer section
-	defaultTTL := c.DefaultPositiveTTL
-	if defaultTTL == 0 {
-		defaultTTL = time.Hour
-	}
-	minTTL := uint32(defaultTTL.Seconds())
+	// For positive responses, take the minimum TTL over all non-OPT records. The fallback
+	// applies only when no record carries a TTL; a large record TTL is never replaced by
+	// the fallback (MaxTTL is the cap). TTLs with the most significant bit set are treated
+	// as 0 (RFC 2181 section 8).
+	minTTL := uint32(math.MaxUint32)
 	found := false
+	consider := func(ttl uint32) {
+		if ttl > math.MaxInt32 {
+			ttl = 0
+		}
+		found = true
+		if ttl < minTTL {
+			minTTL = ttl
+		}
+	}
 
 	for _, rr := range response.Answer {
-		if rr.Header().Ttl < minTTL {
-			minTTL = rr.Header().Ttl
-			found = true
-		}
+		consider(rr.Header().Ttl)
 	}
 
 	// Also check authority and additional sections
 	for _, rr := range response.Ns {
-		if rr.Header().Ttl < minTTL {
-			minTTL = rr.Header().Ttl
-			found = true
-		}
+		consider(rr.Header().Ttl)
 	}
 	for _, rr := range response.Extra {
 		// Skip OPT records (they don't have real TTL)
-		if rr.Header().Rrtype != dns.TypeOPT && rr.Header().Ttl < minTTL {
-			minTTL = rr.Header().Ttl
-			found = true
+		if rr.Header().Rrtype != dns.TypeOPT {
+			consider(rr.Header().Ttl)
 		}
 	}
 
@@ -874,10 +884,18 @@ func (c *Cache) cleanupExpired() {
 		hasMoreExpired := false
 		now := time.Now()
 
+		// With ServeStale an entry stays servable for StaleDuration after expiry. Treat that grace as part of
+		// the item's due time instead of popping it early and skipping it: a skipped item was never re-queued,
+		// so the entry was orphaned from the queue and never swept (unbounded growth with unique names).
+		grace := time.Duration(0)
+		if c.ServeStale {
+			grace = c.StaleDuration
+		}
+
 		c.mutex.Lock()
 		for c.queue.Len() > 0 {
 			item := c.queue[0]
-			if item.expiresAt.After(now) {
+			if item.expiresAt.Add(grace).After(now) {
 				break
 			}
 			heap.Pop(&c.queue)
@@ -895,9 +913,6 @@ func (c *Cache) cleanupExpired() {
 			if !entry.ExpiresAt.Equal(item.expiresAt) {
 				continue
 			}
-			if c.ServeStale && time.Since(entry.ExpiresAt) <= c.StaleDuration {
-				continue
-			}
 			delete(c.entries, item.key)
 			c.lru.Remove(entry.lruNode)
 			removed++
@@ -907,24 +922,44 @@ func (c *Cache) cleanupExpired() {
 		}
 		if c.queue.Len() > 0 {
 			next := c.queue[0]
-			if !next.expiresAt.After(time.Now()) {
+			if !next.expiresAt.Add(grace).After(time.Now()) {
 				hasMoreExpired = true
 			}
 		}
-		c.mutex.Unlock()
-
 		if removed == 0 || !hasMoreExpired {
+			c.compactLocked()
+			c.mutex.Unlock()
 			return
 		}
+		c.mutex.Unlock()
+	}
+}
+
+// compactLocked releases memory held at the high-water mark after a burst has drained.
+// The expiration heap's backing array and the entry map both keep their peak allocation
+// otherwise (slices and Go maps never shrink in place). Callers must hold c.mutex.
+func (c *Cache) compactLocked() {
+	if cap(c.queue) > 4*len(c.queue)+compactMinSlack {
+		c.rebuildExpirationQueueLocked()
+	}
+	if c.entriesHighWater > 4*len(c.entries)+compactMinSlack {
+		entries := make(map[string]*Entry, len(c.entries))
+		for k, e := range c.entries {
+			entries[k] = e
+		}
+		c.entries = entries
+		c.entriesHighWater = len(entries)
 	}
 }
 
 // Stop stops the background cleanup goroutine and waits for it to finish.
 // This should be called when shutting down the resolver.
+// It is safe on a cache that never served a query and safe to call more than once.
 func (c *Cache) Stop() {
-	c.initOnce.Do(func() {}) // Ensure init was called
+	// Initialize if needed, so a never-used cache has a channel to close and stays usable.
+	c.initOnce.Do(c.init)
 
-	close(c.stopCleanup)
+	c.stopOnce.Do(func() { close(c.stopCleanup) })
 	c.cleanupDone.Wait()
 }
 
@@ -959,67 +994,9 @@ func (c *Cache) Clear() {
 	defer c.mutex.Unlock()
 
 	c.entries = make(map[string]*Entry)
+	c.entriesHighWater = 0
 	c.lru.Clear()
 	c.queue = expirationHeap{}
-}
-
-// DomainStatsFor returns statistics for a specific domain.
-func (c *Cache) DomainStatsFor(name string) DomainStats {
-	entry, ok := c.domainStats.Load(strings.ToLower(name))
-	if !ok {
-		return DomainStats{}
-	}
-	stats := entry.(*domainStatsCounters)
-	return DomainStats{
-		Hits:        atomic.LoadUint64(&stats.hits),
-		Misses:      atomic.LoadUint64(&stats.misses),
-		Prefetches:  atomic.LoadUint64(&stats.prefetches),
-		StaleServed: atomic.LoadUint64(&stats.staleServed),
-	}
-}
-
-// AllDomainStats returns a snapshot of every tracked domain.
-func (c *Cache) AllDomainStats() map[string]DomainStats {
-	snapshot := make(map[string]DomainStats)
-	c.domainStats.Range(func(key, value interface{}) bool {
-		stats := value.(*domainStatsCounters)
-		snapshot[key.(string)] = DomainStats{
-			Hits:        atomic.LoadUint64(&stats.hits),
-			Misses:      atomic.LoadUint64(&stats.misses),
-			Prefetches:  atomic.LoadUint64(&stats.prefetches),
-			StaleServed: atomic.LoadUint64(&stats.staleServed),
-		}
-		return true
-	})
-	return snapshot
-}
-
-func (c *Cache) recordDomainHit(name string, stale bool) {
-	stats := c.domainStatsEntry(name)
-	atomic.AddUint64(&stats.hits, 1)
-	if stale {
-		atomic.AddUint64(&stats.staleServed, 1)
-	}
-}
-
-func (c *Cache) recordDomainMiss(name string) {
-	stats := c.domainStatsEntry(name)
-	atomic.AddUint64(&stats.misses, 1)
-}
-
-func (c *Cache) recordPrefetch(name string) {
-	stats := c.domainStatsEntry(name)
-	atomic.AddUint64(&stats.prefetches, 1)
-}
-
-func (c *Cache) domainStatsEntry(name string) *domainStatsCounters {
-	key := strings.ToLower(name)
-	if entry, ok := c.domainStats.Load(key); ok {
-		return entry.(*domainStatsCounters)
-	}
-	stats := &domainStatsCounters{}
-	actual, _ := c.domainStats.LoadOrStore(key, stats)
-	return actual.(*domainStatsCounters)
 }
 
 func (c *Cache) maybePrefetch(key string, entry *Entry, query *dns.Msg, depth int) {
@@ -1058,15 +1035,12 @@ func (c *Cache) maybePrefetch(key string, entry *Entry, query *dns.Msg, depth in
 	if !atomic.CompareAndSwapUint32(&entry.prefetching, 0, 1) {
 		return
 	}
-	go func(name, cacheKey string, e *Entry) {
+	go func(cacheKey string, e *Entry) {
 		defer atomic.StoreUint32(&e.prefetching, 0)
-		_, err, _ := c.requests.Do(cacheKey, func() (interface{}, error) {
+		_, _, _ = c.requests.Do(cacheKey, func() (interface{}, error) {
 			return c.fetchAndStore(query, depth, cacheKey)
 		})
-		if err == nil {
-			c.recordPrefetch(name)
-		}
-	}(strings.ToLower(query.Question[0].Name), key, entry)
+	}(key, entry)
 }
 
 type expirationItem struct {
@@ -1094,6 +1068,7 @@ func (h *expirationHeap) Pop() interface{} {
 		return expirationItem{}
 	}
 	item := old[n-1]
+	old[n-1] = expirationItem{} // drop the key string so the vacated slot does not retain it
 	*h = old[0 : n-1]
 	return item
 }
@@ -1115,7 +1090,7 @@ func init() {
 					}),
 				},
 			},
-			// maxEntries (optional, default 10000)
+			// maxEntries (optional, default DefaultMaxEntries; 0 = unlimited)
 			descriptor.ObjectFiller{
 				ObjectPath: descriptor.Path{"MaxEntries"},
 				ValueSource: descriptor.ValueSources{
@@ -1148,7 +1123,7 @@ func init() {
 							},
 						},
 					},
-					descriptor.DefaultValue{Value: 10000},
+					descriptor.DefaultValue{Value: DefaultMaxEntries},
 				},
 			},
 			// minTTL (optional, default 0 = no override)

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -39,22 +40,48 @@ var allowedTypes = map[uint16]bool{
 }
 
 type HTTPAdminServer struct {
-	AgentAuthConfigured bool
-	agent               *agentBinding
-	Listen              net.IP
-	Port                uint16
-	Path                string
-	Store               string // shared store name; empty joins recordstore.DefaultName
-	Token               string // bearer token; required (the listener fails closed without it)
-	UI                  bool   // optional embedded records editor; disabled by default
+	nodeHealthRunner func(context.Context, string, string, string, []byte) (nodeHealthResult, error)
+	nodeBGPRunner    func(context.Context, string, string, string, []byte) (nodeBGPResult, error)
+
+	NodeAdapterExecutable string
+	NodeAdapterScript     string
+	NodeAuditDirectory    string
+	nodeRunner            func(context.Context, string, string, string) (nodeSnapshot, error)
+	AgentAuthConfigured   bool
+	agent                 *agentBinding
+	Listen                net.IP
+	Port                  uint16
+	Path                  string
+	Store                 string // shared store name; empty joins recordstore.DefaultName
+	Token                 string // bearer token; required (the listener fails closed without it)
+	UI                    bool   // optional embedded UI; disabled by default
+	FollowerStatusOnly    bool   // explicit status-only listener; never binds a record store
+	// TrustedProxySources is an opt-in exact socket-source allowlist for browser
+	// authentication client identity. Forwarded metadata is otherwise ignored.
+	TrustedProxySources []netip.Addr
+	// ListenUnix, when set, replaces the TCP listener with a unix socket at this
+	// absolute path. Its directory must deny other users (no group write, no
+	// other access); the socket is created mode 0660 and inherits the directory
+	// group (setgid), so only the console, root and that group can connect.
+	// Every peer on it is treated as the trusted edge proxy.
+	ListenUnix string
+	// TrustedSSO is the opt-in local edge single sign-on assertion (absent = off).
+	TrustedSSO       *TrustedSSO
+	trustedSSOLogger func(accepted bool, reason string)
 	// SourcePolicyExplain enables the authenticated, read-only offline selector
 	// preview. Configuration binding supplies the immutable selector before Serve.
-	SourcePolicyExplain bool
-	SnapshotReaders     []SnapshotReader
+	SourcePolicyExplain       bool
+	SnapshotReaders           []SnapshotReader
+	RecordAuthorityURL        string // optional fixed loopback gateway base; local identity remains local
+	RecordAuthorityToken      string // server-side upstream credential, never sent to browsers
+	RecordAuthorityTokenFile  string // existing private credential; alternative to inline token
+	recordAuthorityCredential string
 
 	store                *recordstore.Store
 	versioned            *recordstore.VersionedStore
 	sourcePolicySelector sourcepolicy.Explainer
+	followerStatusNames  []string
+	followerStatus       func() []followerObservation
 }
 
 type SnapshotReader struct {
@@ -91,6 +118,40 @@ func validSnapshotReaderToken(value string) bool {
 		}
 	}
 	return true
+}
+
+func trustedProxySourcesValue(original interface{}) (interface{}, bool) {
+	config, ok := original.(map[string]interface{})
+	if !ok {
+		return nil, false
+	}
+	rawValues, present := config["trustedProxySources"]
+	if !present {
+		return []netip.Addr(nil), true
+	}
+	values, ok := rawValues.([]interface{})
+	if !ok || len(values) == 0 || len(values) > 8 {
+		return nil, false
+	}
+	addresses := make([]netip.Addr, 0, len(values))
+	seen := map[netip.Addr]bool{}
+	for _, value := range values {
+		raw, ok := value.(string)
+		if !ok || raw == "" || strings.TrimSpace(raw) != raw {
+			return nil, false
+		}
+		address, err := netip.ParseAddr(raw)
+		if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
+			return nil, false
+		}
+		address = address.Unmap()
+		if seen[address] {
+			return nil, false
+		}
+		seen[address] = true
+		addresses = append(addresses, address)
+	}
+	return addresses, true
 }
 
 func (h *HTTPAdminServer) ValidateSnapshotReaders() error {
@@ -132,39 +193,97 @@ func (h *HTTPAdminServer) Serve(_ func(query *dns.Msg) (reply *dns.Msg), errorHa
 		handleIfError(err, errorHandler)
 		return
 	}
-	h.store, h.versioned = recordstore.Binding(h.Store)
-	if recordstore.FollowerBinding(h.Store) != nil || len(h.SnapshotReaders) > 0 && h.versioned == nil {
-		handleIfError(ErrStoreMode, errorHandler)
+	if err := h.prepareRecordBinding(); err != nil {
+		handleIfError(err, errorHandler)
 		return
 	}
-	srv := &http.Server{
+	if h.TrustedSSO != nil && (h.ValidateTrustedSSO() != nil || !h.TrustedSSO.loaded) {
+		handleIfError(ErrTrustedSSO, errorHandler)
+		return
+	}
+	if h.ListenUnix != "" {
+		listener, err := h.listenUnix()
+		if err != nil {
+			handleIfError(err, errorHandler)
+			return
+		}
+		srv := h.httpServer()
+		handleIfError(srv.Serve(listener), errorHandler)
+		return
+	}
+	srv := h.httpServer()
+	handleIfError(srv.ListenAndServe(), errorHandler)
+}
+
+func (h *HTTPAdminServer) httpServer() *http.Server {
+	return &http.Server{
 		Addr:              net.JoinHostPort(h.Listen.String(), strconv.Itoa(int(h.Port))),
 		Handler:           h.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    8 << 10,
+		MaxHeaderBytes:    h.maxHeaderBytes(),
+		ConnContext:       markUnixPeer,
 	}
-	handleIfError(srv.ListenAndServe(), errorHandler)
+}
+
+// maxHeaderBytes leaves room for the edge-verified tokens of a trusted SSO assertion.
+func (h *HTTPAdminServer) maxHeaderBytes() int {
+	if h.TrustedSSO != nil {
+		return 48 << 10
+	}
+	return 8 << 10
 }
 
 // routes builds the authenticated request multiplexer. It is separated from Serve so
 // the handlers can be driven in tests without binding a socket.
-func (h *HTTPAdminServer) routes() *http.ServeMux {
+func (h *HTTPAdminServer) routes() http.Handler {
+	return h.trustedSSOGate(h.routeMux())
+}
+
+func (h *HTTPAdminServer) routeMux() *http.ServeMux {
 	base := h.basePath()
 	mux := http.NewServeMux()
+	h.nodeRoutes(mux, base)
+	if h.FollowerStatusOnly {
+		if h.ValidateFollowerStatusOnly() != nil {
+			return mux
+		}
+		h.followerRoutes(mux, base)
+		if h.UI {
+			h.consoleRoutes(mux, base)
+			h.followerOnlyUIRoutes(mux, base)
+		}
+		return mux
+	}
+	if h.recordGatewayEnabled() {
+		if h.ValidateRecordGateway() != nil || h.agent == nil || h.agent.origin == "" {
+			return mux
+		}
+		h.agentRoutes(mux, base)
+		h.recordGatewayRoutes(mux, base)
+		if h.UI {
+			h.consoleRoutes(mux, base)
+			h.routerOSPreviewRoutes(mux, base)
+			h.editorRoutes(mux, base)
+		}
+		return mux
+	}
 	h.agentRoutes(mux, base)
+	h.followerRoutes(mux, base)
 	if h.SourcePolicyExplain {
 		h.sourcePolicyExplainRoutes(mux, base)
 	}
 	if h.UI {
+		h.consoleRoutes(mux, base)
 		h.routerOSPreviewRoutes(mux, base)
 	}
 	if h.versioned != nil {
 		mux.HandleFunc("GET "+base+"/snapshot", h.withScopes(h.handleSnapshot, true, adminauth.RecordsRead))
 		mux.HandleFunc("GET "+base+"/snapshot/events", h.withScopes(h.handleSnapshotEvents, true, adminauth.RecordsRead, adminauth.SnapshotEvents))
 		mux.HandleFunc("POST "+base+"/snapshot", h.withScopes(h.handleReplace, false, adminauth.RecordsWrite))
+		mux.HandleFunc("POST "+base+"/snapshot/rrset", h.withScopes(h.handleRRsetMutation, false, adminauth.RecordsWrite))
 		blocked := func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "versioned_batch_required"})
 		}
@@ -512,6 +631,13 @@ func init() {
 				},
 			},
 			descriptor.ObjectFiller{
+				ObjectPath: descriptor.Path{"FollowerStatusOnly"},
+				ValueSource: descriptor.ValueSources{
+					descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"followerStatusOnly"}, AssignableKind: descriptor.KindBool},
+					descriptor.DefaultValue{Value: false},
+				},
+			},
+			descriptor.ObjectFiller{
 				ObjectPath: descriptor.Path{"SourcePolicyExplain"},
 				ValueSource: descriptor.ValueSources{
 					descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"sourcePolicyExplain"}, AssignableKind: descriptor.KindBool},
@@ -528,6 +654,30 @@ func init() {
 					descriptor.DefaultValue{Value: ""},
 				},
 			},
+			descriptor.ObjectFiller{
+				ObjectPath: descriptor.Path{"TrustedProxySources"},
+				ValueSource: descriptor.ObjectAtPath{
+					ObjectPath:     descriptor.Root,
+					AssignableKind: descriptor.AssignmentFunction(trustedProxySourcesValue),
+				},
+			},
+			descriptor.ObjectFiller{
+				ObjectPath: descriptor.Path{"ListenUnix"},
+				ValueSource: descriptor.ValueSources{
+					descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"listenUnix"}, AssignableKind: descriptor.KindString},
+					descriptor.DefaultValue{Value: ""},
+				},
+			},
+			descriptor.ObjectFiller{
+				ObjectPath: descriptor.Path{"TrustedSSO"},
+				ValueSource: descriptor.ObjectAtPath{
+					ObjectPath:     descriptor.Root,
+					AssignableKind: descriptor.AssignmentFunction(trustedSSOValue),
+				},
+			},
+			descriptor.ObjectFiller{ObjectPath: descriptor.Path{"NodeAdapterExecutable"}, ValueSource: descriptor.ValueSources{descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"nodeAdapterExecutable"}, AssignableKind: descriptor.KindString}, descriptor.DefaultValue{Value: ""}}}, descriptor.ObjectFiller{ObjectPath: descriptor.Path{"NodeAdapterScript"}, ValueSource: descriptor.ValueSources{descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"nodeAdapterScript"}, AssignableKind: descriptor.KindString}, descriptor.DefaultValue{Value: ""}}}, descriptor.ObjectFiller{ObjectPath: descriptor.Path{"NodeAuditDirectory"}, ValueSource: descriptor.ValueSources{descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"nodeAuditDirectory"}, AssignableKind: descriptor.KindString}, descriptor.DefaultValue{Value: ""}}}, descriptor.ObjectFiller{ObjectPath: descriptor.Path{"RecordAuthorityURL"}, ValueSource: descriptor.ValueSources{descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"recordAuthorityURL"}, AssignableKind: descriptor.KindString}, descriptor.DefaultValue{Value: ""}}},
+			descriptor.ObjectFiller{ObjectPath: descriptor.Path{"RecordAuthorityToken"}, ValueSource: descriptor.ValueSources{descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"recordAuthorityToken"}, AssignableKind: descriptor.KindString}, descriptor.DefaultValue{Value: ""}}},
+			descriptor.ObjectFiller{ObjectPath: descriptor.Path{"RecordAuthorityTokenFile"}, ValueSource: descriptor.ValueSources{descriptor.ObjectAtPath{ObjectPath: descriptor.Path{"recordAuthorityTokenFile"}, AssignableKind: descriptor.KindString}, descriptor.DefaultValue{Value: ""}}},
 			descriptor.ObjectFiller{
 				ObjectPath: descriptor.Path{"SnapshotReaders"},
 				ValueSource: descriptor.ValueSources{

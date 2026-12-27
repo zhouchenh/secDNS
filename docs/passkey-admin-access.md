@@ -12,7 +12,7 @@ of that database and its matching key. Use a locally built administration tool:
 
 ```sh
 secdns-adminauth -definition /private/admin-definition.json -operation enable-passkeys \
-  -public-origin https://secdns.aircloud.pro -rp-id secdns.aircloud.pro
+  -public-origin https://dns.example.com -rp-id dns.example.com
 ```
 
 This validates initialized schema 3, atomically adds schema 4 and a random stable

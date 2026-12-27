@@ -33,7 +33,7 @@ Example integration fragment (substitute private absolute paths and retain the l
   },
   "listeners": [{
     "type": "httpAdminServer", "authStore": "management",
-    "publicOrigin": "https://secdns.aircloud.pro"
+    "publicOrigin": "https://dns.example.com"
   }]
 }
 ```
